@@ -51,6 +51,19 @@ const MAX_CACHED_BLOCKS = IRREVERSIBLE_THRESHOLD * 2;
 const lastApiCallTime: Record<string, number> = {};
 
 /**
+ * Clear the in-memory block txids cache for a network (or all networks).
+ */
+export function resetBlockTxidsCache(networkId?: string): void {
+  if (networkId) {
+    blockTxidsCache[networkId] = {};
+  } else {
+    for (const key of Object.keys(blockTxidsCache)) {
+      blockTxidsCache[key] = {};
+    }
+  }
+}
+
+/**
  * Helper function to make API calls with retry and delay
  * Includes rate limiting to prevent "Too Many Requests" errors
  */
@@ -306,7 +319,7 @@ async function sendNotifications(networkId: string) {
 /**
  * Main monitoring function
  */
-async function monitorTransactions(networkId: string): Promise<void> {
+export async function monitorTransactions(networkId: string): Promise<void> {
   const db = getDb(networkId);
 
   try {
@@ -319,13 +332,16 @@ async function monitorTransactions(networkId: string): Promise<void> {
         }
       | undefined;
 
-    const lastCheckedHeight = state?.last_checked_height || 0;
+    const hasCheckedBefore =
+      state?.last_checked_height !== null &&
+      state?.last_checked_height !== undefined;
+    const lastCheckedHeight = state?.last_checked_height ?? 0;
     const currentHeight = parseInt(
       await apiCallWithRetry(() => getLatestBlockHeight(networkId), networkId),
       10,
     );
 
-    if (!lastCheckedHeight) {
+    if (!hasCheckedBefore) {
       logger.info(`First run for ${networkId}`);
 
       // Check if there are any vault_txids with status other than 'unchecked'
@@ -365,29 +381,32 @@ async function monitorTransactions(networkId: string): Promise<void> {
       () => getMempoolTxids(networkId),
       networkId,
     );
+    const mempoolTxidsSet = new Set(mempoolTxids);
+
     for (const tx of uncheckedTxs) {
       const txStatus = await apiCallWithRetry(
         () => getTxStatus(tx.txid, networkId),
         networkId,
       );
 
-      if (txStatus.confirmed || mempoolTxids.includes(tx.txid)) {
-        // Transaction is confirmed in a block
-        const confirmations = txStatus.block_height
-          ? currentHeight - txStatus.block_height + 1
-          : 0;
+      if (txStatus?.confirmed || mempoolTxidsSet.has(tx.txid)) {
+        // Transaction is confirmed in a block or currently in mempool
+        const confirmations =
+          txStatus?.confirmed && txStatus.block_height !== undefined
+            ? currentHeight - txStatus.block_height + 1
+            : 0;
         const status =
           confirmations >= IRREVERSIBLE_THRESHOLD
             ? "irreversible"
             : "reversible";
 
-        //mempool or few blocks in:
+        // mempool or few blocks in:
         db.prepare("UPDATE vault_txids SET status = ? WHERE txid = ?").run(
           status,
           tx.txid,
         );
       } else {
-        //not seen yet
+        // not seen yet
         db.prepare("UPDATE vault_txids SET status = ? WHERE txid = ?").run(
           "unseen",
           tx.txid,
@@ -400,15 +419,18 @@ async function monitorTransactions(networkId: string): Promise<void> {
       );
     }
 
-    if (lastCheckedHeight) {
-      const reorgSafeStartHeight = lastCheckedHeight - IRREVERSIBLE_THRESHOLD;
+    if (hasCheckedBefore) {
+      const reorgSafeStartHeight = Math.max(
+        0,
+        Math.min(lastCheckedHeight, currentHeight) - IRREVERSIBLE_THRESHOLD,
+      );
       logger.info(
         `Resuming ${networkId} monitoring from block height ${reorgSafeStartHeight} to ${currentHeight} (accounting for possible reorgs)`,
       );
-      const scannedBlockTxids: string[] = [];
+      const scannedBlockTxidsSet = new Set<string>();
       // Process all blocks from last checked to current.
-      // Consider possible reorg by start the search IRREVERSIBLE_THRESHOLD
-      // blocks before the last checked.
+      // Consider possible reorg by starting IRREVERSIBLE_THRESHOLD
+      // blocks before the last checked height.
       for (
         let height = reorgSafeStartHeight;
         height <= currentHeight;
@@ -421,7 +443,10 @@ async function monitorTransactions(networkId: string): Promise<void> {
 
         // Get block transactions (from cache if available)
         const blockTxids = await getBlockTxidsWithCache(blockHash, networkId);
-        scannedBlockTxids.push(...blockTxids);
+        const blockTxidsSet = new Set(blockTxids);
+        for (const blockTxid of blockTxids) {
+          scannedBlockTxidsSet.add(blockTxid);
+        }
 
         // Get all transactions that need checking
         const txsToCheck = db
@@ -441,7 +466,7 @@ async function monitorTransactions(networkId: string): Promise<void> {
 
         // Check each transaction
         for (const tx of txsToCheck) {
-          if (blockTxids.includes(tx.txid)) {
+          if (blockTxidsSet.has(tx.txid)) {
             // Transaction found in this block
             const confirmations = currentHeight - height + 1;
             const status =
@@ -453,7 +478,7 @@ async function monitorTransactions(networkId: string): Promise<void> {
               status,
               tx.txid,
             );
-          } else if (mempoolTxids.includes(tx.txid) && tx.status === "unseen") {
+          } else if (mempoolTxidsSet.has(tx.txid) && tx.status === "unseen") {
             // Transaction is in mempool
             db.prepare("UPDATE vault_txids SET status = ? WHERE txid = ?").run(
               "reversible",
@@ -463,13 +488,26 @@ async function monitorTransactions(networkId: string): Promise<void> {
         }
       }
 
+      // Also catch any unseen transactions currently in mempool (e.g. if no blocks scanned)
+      const unseenTxs = db
+        .prepare("SELECT txid FROM vault_txids WHERE status = 'unseen'")
+        .all() as Array<{ txid: string }>;
+      for (const tx of unseenTxs) {
+        if (mempoolTxidsSet.has(tx.txid)) {
+          db.prepare("UPDATE vault_txids SET status = ? WHERE txid = ?").run(
+            "reversible",
+            tx.txid,
+          );
+        }
+      }
+
       // This section handles transaction disappearance detection
       // A transaction can disappear due to:
       // 1. Blockchain reorganization (reorg) - when a chain of blocks is
       //    replaced by a longer chain
       // 2. Mempool purge - when a transaction is evicted from the mempool due
       //    to low fees, conflicts, or timeout
-      const txsToCheck = db
+      const reversibleTxs = db
         .prepare(
           `
           SELECT txid, status
@@ -480,14 +518,12 @@ async function monitorTransactions(networkId: string): Promise<void> {
         .all() as Array<{
         txid: string;
         status: string;
-        vaultId: string;
-        commitmentTxid: string | null;
       }>;
       // Check if transaction is in either scanned blocks OR mempool
-      for (const tx of txsToCheck)
+      for (const tx of reversibleTxs)
         if (
-          !scannedBlockTxids.includes(tx.txid) &&
-          !mempoolTxids.includes(tx.txid)
+          !scannedBlockTxidsSet.has(tx.txid) &&
+          !mempoolTxidsSet.has(tx.txid)
         ) {
           // This reversible transaction cannot be found anymore in the last
           // IRREVERSIBLE_THRESHOLD blocks or mempool!

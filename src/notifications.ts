@@ -40,7 +40,11 @@ export interface NotificationPayload {
   };
 }
 
-export async function sendPushNotification(
+export type PushNotificationSender = (
+  payload: NotificationPayload,
+) => Promise<boolean>;
+
+async function defaultSendPushNotification(
   payload: NotificationPayload,
 ): Promise<boolean> {
   try {
@@ -81,4 +85,19 @@ export async function sendPushNotification(
     logger.error("Error sending push notification:", error);
     return false;
   }
+}
+
+let pushNotificationSender: PushNotificationSender =
+  defaultSendPushNotification;
+
+export function setPushNotificationSender(
+  sender?: PushNotificationSender,
+): void {
+  pushNotificationSender = sender ?? defaultSendPushNotification;
+}
+
+export async function sendPushNotification(
+  payload: NotificationPayload,
+): Promise<boolean> {
+  return pushNotificationSender(payload);
 }

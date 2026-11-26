@@ -156,11 +156,13 @@ The Watchtower API uses a commitment verification system to prevent abuse:
 
 - When enabled with `--with-commitments` flag, each vault registration requires a valid commitment transaction
 - The `commitment` is the actual transaction that created the vault on the blockchain
-- This transaction should have paid a fee to an authorized service address
+- Two commitment proofs are accepted:
+  - **Rewind1 (legacy):** the transaction pays a fee to an authorized service address in `{networkId}.sqlite`
+  - **Rewind2 (P2A / on-chain backup):** the transaction (v2 or v3) has a valid on-chain `REW\x01` `OP_RETURN` backup transaction spending one of its P2WPKH outputs (`vout >= 1`), verified via the configured Esplora API (clients may optionally pass `backupTx` hex to speed up verification, or omit it and let the watchtower discover it via `/tx/{txid}/outspends`), and registers exactly one trigger transaction ID
 - The transactions being monitored by the watchtower are those that spend from this commitment
   (i.e., transactions that initiate the unfreezing of a vault)
 - This commitment system serves several important purposes:
-  - Prevents spam registrations by requiring a real on-chain payment
+  - Prevents spam registrations by requiring a real on-chain vault transaction
   - Ensures only legitimate vaults can be registered with the service
 - Each commitment can only be used for one vault ID
 - Note: If you're running your own private watchtower, you can disable this feature
@@ -281,8 +283,9 @@ The Watchtower provides a simple REST API for registering vaults and acknowledgi
       {
         "vaultId": "vault123",
         "vaultNumber": 1,
-        "triggerTxIds": ["txid1", "txid2"],
-        "commitment": "0200000001abcdef..." // Required when commitment verification is enabled
+        "triggerTxIds": ["txid1"],
+        "commitment": "030000000001...", // Required when commitment verification is enabled
+        "backupTx": "030000000001..." // Optional Rewind2 on-chain backup tx hex (speeds up --with-commitments)
       },
       {
         "vaultId": "vault456",

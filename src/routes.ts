@@ -13,7 +13,7 @@
  */
 
 import { Express, Request, Response } from "express";
-import { getDb } from "./db";
+import { getDb, isDbInitialized } from "./db";
 import { createLogger } from "./logger";
 import { verifyCommitmentAuthorization } from "./commitments";
 import { NotificationData } from "./notifications";
@@ -21,10 +21,41 @@ import { NotificationData } from "./notifications";
 // Create logger for this module
 const logger = createLogger("Routes");
 
+const TXID_REGEX = /^[0-9a-f]{64}$/i;
+
+class RouteError extends Error {
+  statusCode: number;
+  errorTitle: string;
+
+  constructor(statusCode: number, errorTitle: string, message?: string) {
+    super(message || errorTitle);
+    this.statusCode = statusCode;
+    this.errorTitle = errorTitle;
+  }
+}
+
+interface ValidatedVaultInput {
+  vaultId: string;
+  vaultNumber: number;
+  triggerTxIds: string[];
+  commitment?: string;
+  backupTx?: string;
+  commitmentTxid?: string;
+}
+
+function isValidTxid(value: unknown): value is string {
+  return typeof value === "string" && TXID_REGEX.test(value);
+}
+
+export interface RegisterRoutesOptions {
+  commitmentRetryDelaysMs?: number[];
+}
+
 export function registerRoutes(
   app: Express,
   dbFolder: string,
   requireCommitments = false,
+  options?: RegisterRoutesOptions,
 ) {
   /**
    * POST /watchtower/register and /:networkId/watchtower/register
@@ -53,6 +84,13 @@ export function registerRoutes(
           return;
         }
 
+        if (!isDbInitialized(networkId)) {
+          res.status(503).json({
+            error: `Network '${networkId}' is not enabled on this watchtower`,
+          });
+          return;
+        }
+
         if (
           !pushToken ||
           !Array.isArray(vaults) ||
@@ -70,70 +108,172 @@ export function registerRoutes(
         const db = getDb(networkId);
 
         try {
-          // Use better-sqlite3's transaction API
+          // 1. Validate request payload upfront
+          const validatedVaults: ValidatedVaultInput[] = [];
+          for (const rawVault of vaults) {
+            if (!rawVault || typeof rawVault !== "object") {
+              throw new RouteError(
+                400,
+                "Invalid vault data. vaultId, vaultNumber, and triggerTxIds array are required",
+              );
+            }
+
+            const { vaultId, triggerTxIds, commitment, backupTx, vaultNumber } =
+              rawVault as Record<string, unknown>;
+
+            if (
+              typeof vaultId !== "string" ||
+              !vaultId ||
+              !Array.isArray(triggerTxIds) ||
+              triggerTxIds.length === 0 ||
+              !triggerTxIds.every(isValidTxid)
+            ) {
+              logger.error(
+                `Invalid vault data for ${networkId} network: missing or malformed vaultId/triggerTxIds`,
+                { vaultId, triggerTxIds },
+              );
+              throw new RouteError(
+                400,
+                "Invalid vault data. vaultId, vaultNumber, and non-empty triggerTxIds array of valid txids are required",
+              );
+            }
+
+            // Validate vaultNumber is a non-negative integer
+            if (
+              typeof vaultNumber !== "number" ||
+              !Number.isInteger(vaultNumber) ||
+              vaultNumber < 0
+            ) {
+              logger.error(
+                `Invalid vaultNumber for ${networkId} network: ${String(vaultNumber)}`,
+                { vaultId },
+              );
+              throw new RouteError(
+                400,
+                "Invalid vaultNumber. Must be a non-negative integer",
+              );
+            }
+
+            if (
+              backupTx !== undefined &&
+              (typeof backupTx !== "string" || backupTx.trim() === "")
+            ) {
+              throw new RouteError(
+                400,
+                "Invalid vault data. backupTx must be a non-empty hex string when provided",
+              );
+            }
+
+            if (requireCommitments) {
+              if (typeof commitment !== "string" || commitment.trim() === "") {
+                logger.error(
+                  `Missing commitment for vault ${vaultId} on ${networkId} network`,
+                );
+                throw new RouteError(
+                  403,
+                  "Invalid commitment",
+                  "A commitment transaction is required for vault registration",
+                );
+              }
+            }
+
+            const normalizedTriggerTxIds = Array.from(
+              new Set(triggerTxIds.map((txid) => txid.toLowerCase())),
+            );
+
+            validatedVaults.push({
+              vaultId,
+              vaultNumber,
+              triggerTxIds: normalizedTriggerTxIds,
+              ...(typeof commitment === "string" ? { commitment } : {}),
+              ...(typeof backupTx === "string" ? { backupTx } : {}),
+            });
+          }
+
+          // 2. Verify commitments asynchronously BEFORE opening the synchronous SQLite transaction
+          if (requireCommitments) {
+            const batchCommitments = new Map<string, string>();
+            for (const vault of validatedVaults) {
+              const verificationResult = await verifyCommitmentAuthorization(
+                vault.commitment!,
+                networkId,
+                dbFolder,
+                vault.vaultId,
+                {
+                  triggerTxCount: vault.triggerTxIds.length,
+                  ...(vault.backupTx !== undefined
+                    ? { backupTx: vault.backupTx }
+                    : {}),
+                  ...(options?.commitmentRetryDelaysMs !== undefined
+                    ? { retryDelaysMs: options.commitmentRetryDelaysMs }
+                    : {}),
+                },
+              );
+
+              if (!verificationResult.isValid || !verificationResult.txid) {
+                const statusCode = verificationResult.statusCode ?? 403;
+                throw new RouteError(
+                  statusCode,
+                  statusCode === 503
+                    ? "Service unavailable"
+                    : "Invalid commitment",
+                  verificationResult.error ||
+                    "Unknown error while verifying the commitment",
+                );
+              }
+
+              const commitmentTxid = verificationResult.txid;
+              const existingInBatch = batchCommitments.get(commitmentTxid);
+              if (existingInBatch && existingInBatch !== vault.vaultId) {
+                throw new RouteError(
+                  403,
+                  "Invalid commitment",
+                  "Commitment already used for a different vault",
+                );
+              }
+              batchCommitments.set(commitmentTxid, vault.vaultId);
+              vault.commitmentTxid = commitmentTxid;
+
+              logger.info(
+                `Valid ${verificationResult.kind ?? "existing"} commitment ${commitmentTxid} verified for vault ${vault.vaultId} on ${networkId} network`,
+              );
+            }
+          }
+
+          // 3. Persist atomically inside better-sqlite3 transaction
           db.transaction(() => {
-            // Insert or update each vault and its transaction ids.
-            for (const vault of vaults) {
-              const { vaultId, triggerTxIds, commitment, vaultNumber } = vault;
-              if (!vaultId || !Array.isArray(triggerTxIds)) {
-                logger.error(
-                  `Invalid vault data for ${networkId} network: missing vaultId or triggerTxIds`,
-                  { vaultId, triggerTxIds },
-                );
-                throw new Error(
-                  "Invalid vault data. vaultId, vaultNumber, and triggerTxIds array are required",
-                );
-              }
+            for (const vault of validatedVaults) {
+              const { vaultId, triggerTxIds, vaultNumber, commitmentTxid } =
+                vault;
 
-              // Validate vaultNumber is a non-negative integer
-              if (
-                vaultNumber === undefined ||
-                !Number.isInteger(vaultNumber) ||
-                vaultNumber < 0
-              ) {
-                logger.error(
-                  `Invalid vaultNumber for ${networkId} network: ${vaultNumber}`,
-                  { vaultId },
-                );
-                throw new Error(
-                  "Invalid vaultNumber. Must be a non-negative integer",
-                );
-              }
-
-              // Verify commitment if required
               if (requireCommitments) {
-                if (!commitment) {
-                  logger.error(
-                    `Missing commitment for vault ${vaultId} on ${networkId} network`,
-                  );
-                  throw new Error(
-                    "A commitment transaction is required for vault registration",
-                  );
-                }
-
-                const verificationResult = verifyCommitmentAuthorization(
-                  commitment,
-                  networkId,
-                  dbFolder,
-                  vaultId,
-                );
-
-                if (!verificationResult.isValid) {
-                  throw new Error(
-                    verificationResult.error ||
-                      "Unknown error while verifying the commitment",
+                if (!commitmentTxid) {
+                  throw new RouteError(
+                    500,
+                    "Internal server error",
+                    "Missing verified commitmentTxid",
                   );
                 }
 
-                // Store the commitment in the database
-                const commitmentTxid = verificationResult.txid!;
+                // Re-check inside transaction to avoid TOCTOU races between concurrent requests
+                const existingCommitment = db
+                  .prepare("SELECT vaultId FROM commitments WHERE txid = ?")
+                  .get(commitmentTxid) as { vaultId: string } | undefined;
+
+                if (
+                  existingCommitment &&
+                  existingCommitment.vaultId !== vaultId
+                ) {
+                  throw new RouteError(
+                    403,
+                    "Invalid commitment",
+                    "Commitment already used for a different vault",
+                  );
+                }
+
                 db.prepare(
                   "INSERT OR IGNORE INTO commitments (txid, vaultId) VALUES (?, ?)",
                 ).run(commitmentTxid, vaultId);
-
-                logger.info(
-                  `Valid commitment ${commitmentTxid} verified for vault ${vaultId} on ${networkId} network`,
-                );
               }
 
               // Check if this vault has already been notified and transaction is irreversible
@@ -190,19 +330,16 @@ export function registerRoutes(
                 );
 
                 // Process each transaction ID only if this is a new notification
-                // Insert transaction if it doesn't exist yet
-                const commitmentTxid = requireCommitments
-                  ? (
+                const storedCommitmentTxid = requireCommitments
+                  ? (commitmentTxid ??
+                    (
                       db
                         .prepare(
                           "SELECT txid FROM commitments WHERE vaultId = ?",
                         )
-                        .get(vaultId) as
-                        | {
-                            txid: string;
-                          }
-                        | undefined
-                    )?.txid
+                        .get(vaultId) as { txid: string } | undefined
+                    )?.txid ??
+                    null)
                   : null;
 
                 const insertTxStmt = db.prepare(
@@ -210,7 +347,7 @@ export function registerRoutes(
                 );
 
                 for (const txid of triggerTxIds) {
-                  insertTxStmt.run(txid, vaultId, commitmentTxid);
+                  insertTxStmt.run(txid, vaultId, storedCommitmentTxid);
                 }
 
                 logger.info(
@@ -227,12 +364,12 @@ export function registerRoutes(
           })();
 
           logger.info(
-            `Successfully registered ${vaults.length} vaults for wallet "${walletName}" (ID: ${walletUUID}) on ${networkId} network`,
+            `Successfully registered ${validatedVaults.length} vaults for wallet "${walletName}" (ID: ${walletUUID}) on ${networkId} network`,
             { requestId: req.requestId },
           );
           res.sendStatus(200);
         } catch (error) {
-          logger.error(`Database transaction failed on ${networkId} network`, {
+          logger.error(`Registration failed on ${networkId} network`, {
             error: error instanceof Error ? error.message : String(error),
             walletUUID,
             walletName,
@@ -240,20 +377,16 @@ export function registerRoutes(
             requestId: req.requestId,
           });
 
-          // Send appropriate error response based on the error message
-          if (error instanceof Error) {
-            if (error.message.includes("Invalid vault data")) {
+          if (error instanceof RouteError) {
+            if (error.statusCode === 400) {
               res.status(400).json({ error: error.message });
-              return;
-            } else if (error.message.includes("Invalid vaultNumber")) {
-              res.status(400).json({ error: error.message });
-              return;
-            } else if (error.message.includes("commitment")) {
-              res
-                .status(403)
-                .json({ error: "Invalid commitment", message: error.message });
               return;
             }
+            res.status(error.statusCode).json({
+              error: error.errorTitle,
+              message: error.message,
+            });
+            return;
           }
 
           throw error;
@@ -293,6 +426,13 @@ export function registerRoutes(
           res.status(400).json({
             error:
               "Invalid networkId. Must be 'bitcoin', 'testnet', 'tape', or 'regtest'",
+          });
+          return;
+        }
+
+        if (!isDbInitialized(networkId)) {
+          res.status(503).json({
+            error: `Network '${networkId}' is not enabled on this watchtower`,
           });
           return;
         }
@@ -362,6 +502,13 @@ export function registerRoutes(
           res.status(400).json({
             error:
               "Invalid networkId. Must be 'bitcoin', 'testnet', 'tape', or 'regtest'",
+          });
+          return;
+        }
+
+        if (!isDbInitialized(networkId)) {
+          res.status(503).json({
+            error: `Network '${networkId}' is not enabled on this watchtower`,
           });
           return;
         }

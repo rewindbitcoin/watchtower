@@ -74,6 +74,10 @@ export function initDb(dbPath: string, networkId: string) {
   return db;
 }
 
+export function isDbInitialized(networkId: string): boolean {
+  return Boolean(dbConnections[networkId]);
+}
+
 export function getDb(networkId: string) {
   if (!dbConnections[networkId]) {
     throw new Error(`Database for network ${networkId} not initialized`);

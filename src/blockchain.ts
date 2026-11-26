@@ -18,6 +18,28 @@ const logger = createLogger("blockchain");
 
 // Functions to interact with the blockchain endpoints using fetch()
 
+export interface TxStatus {
+  confirmed: boolean;
+  block_height?: number;
+  block_hash?: string;
+  block_time?: number;
+}
+
+export interface TxOutspend {
+  spent: boolean;
+  txid?: string;
+  vin?: number;
+  status?: TxStatus;
+}
+
+export interface EsploraTx {
+  txid: string;
+  version: number;
+  vin: Array<{ txid: string; vout: number }>;
+  vout: Array<{ scriptpubkey: string; value: number }>;
+  status?: TxStatus;
+}
+
 // Base URLs for different networks
 const API_BASE_URLS = {
   bitcoin: "https://blockstream.info/api",
@@ -32,7 +54,15 @@ const DEFAULT_TIMEOUT = 30000; // 30 seconds
 
 // Function to set custom API URL for regtest
 export function setRegtestApiUrl(url: string): void {
-  API_BASE_URLS.regtest = url;
+  API_BASE_URLS.regtest = url.replace(/\/+$/, "");
+}
+
+function getApiBaseUrl(network: string): string {
+  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+  if (!baseUrl) {
+    throw new Error(`No Esplora API base URL configured for network ${network}`);
+  }
+  return baseUrl;
 }
 
 /**
@@ -69,7 +99,7 @@ async function fetchWithTimeout(
 export async function getLatestBlockHeight(
   network: string = "bitcoin",
 ): Promise<string> {
-  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+  const baseUrl = getApiBaseUrl(network);
   try {
     const response = await fetchWithTimeout(`${baseUrl}/blocks/tip/height`);
     if (!response.ok)
@@ -87,7 +117,7 @@ export async function getBlockHashByHeight(
   height: number,
   network: string = "bitcoin",
 ): Promise<string> {
-  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+  const baseUrl = getApiBaseUrl(network);
   try {
     const response = await fetchWithTimeout(
       `${baseUrl}/block-height/${height}`,
@@ -110,7 +140,7 @@ export async function getBlockTxids(
   blockHash: string,
   network: string = "bitcoin",
 ): Promise<string[]> {
-  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+  const baseUrl = getApiBaseUrl(network);
   try {
     const response = await fetchWithTimeout(
       `${baseUrl}/block/${blockHash}/txids`,
@@ -119,7 +149,7 @@ export async function getBlockTxids(
       throw new Error(
         `Failed to fetch txids for block: ${response.statusText}`,
       );
-    return response.json();
+    return response.json() as Promise<string[]>;
   } catch (error) {
     logger.error(
       `Error fetching txids for block ${blockHash} on ${network}`,
@@ -132,12 +162,12 @@ export async function getBlockTxids(
 export async function getMempoolTxids(
   network: string = "bitcoin",
 ): Promise<string[]> {
-  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+  const baseUrl = getApiBaseUrl(network);
   try {
     const response = await fetchWithTimeout(`${baseUrl}/mempool/txids`);
     if (!response.ok)
       throw new Error(`Failed to fetch mempool txids: ${response.statusText}`);
-    return response.json();
+    return response.json() as Promise<string[]>;
   } catch (error) {
     logger.error(`Error fetching mempool txids for ${network}`, error);
     throw error;
@@ -145,8 +175,11 @@ export async function getMempoolTxids(
 }
 
 // Check transaction status
-export async function getTxStatus(txid: string, network: string = "bitcoin") {
-  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+export async function getTxStatus(
+  txid: string,
+  network: string = "bitcoin",
+): Promise<TxStatus | null> {
+  const baseUrl = getApiBaseUrl(network);
   try {
     const response = await fetchWithTimeout(`${baseUrl}/tx/${txid}/status`);
     if (!response.ok && response.status !== 404) {
@@ -157,7 +190,7 @@ export async function getTxStatus(txid: string, network: string = "bitcoin") {
     if (response.status === 404) {
       return null; // Transaction not found
     }
-    return response.json();
+    return response.json() as Promise<TxStatus>;
   } catch (error) {
     logger.error(`Error fetching tx status for ${txid} on ${network}`, error);
     throw error;
@@ -168,10 +201,13 @@ export async function getTxStatus(txid: string, network: string = "bitcoin") {
  * Get transaction details including inputs and outputs
  * @param txid Transaction ID
  * @param network Network identifier
- * @returns Transaction details
+ * @returns Transaction details or null if not found
  */
-async function getTransaction(txid: string, network: string = "bitcoin") {
-  const baseUrl = API_BASE_URLS[network as keyof typeof API_BASE_URLS];
+export async function getTransaction(
+  txid: string,
+  network: string = "bitcoin",
+): Promise<EsploraTx | null> {
+  const baseUrl = getApiBaseUrl(network);
   try {
     const response = await fetchWithTimeout(`${baseUrl}/tx/${txid}`);
     if (!response.ok && response.status !== 404) {
@@ -182,9 +218,61 @@ async function getTransaction(txid: string, network: string = "bitcoin") {
     if (response.status === 404) {
       return null; // Transaction not found
     }
-    return response.json();
+    return response.json() as Promise<EsploraTx>;
   } catch (error) {
     logger.error(`Error fetching tx details for ${txid} on ${network}`, error);
+    throw error;
+  }
+}
+
+/**
+ * Get raw transaction hex from Esplora.
+ * Returns null when the transaction is not found (HTTP 404).
+ */
+export async function getTransactionHex(
+  txid: string,
+  network: string = "bitcoin",
+): Promise<string | null> {
+  const baseUrl = getApiBaseUrl(network);
+  try {
+    const response = await fetchWithTimeout(`${baseUrl}/tx/${txid}/hex`);
+    if (!response.ok && response.status !== 404) {
+      throw new Error(
+        `Failed to get tx hex for ${txid}: ${response.statusText}`,
+      );
+    }
+    if (response.status === 404) {
+      return null;
+    }
+    return (await response.text()).trim();
+  } catch (error) {
+    logger.error(`Error fetching tx hex for ${txid} on ${network}`, error);
+    throw error;
+  }
+}
+
+/**
+ * Get spending status for every output of a transaction.
+ * Returns null when the transaction is not found (HTTP 404).
+ */
+export async function getTxOutspends(
+  txid: string,
+  network: string = "bitcoin",
+): Promise<TxOutspend[] | null> {
+  const baseUrl = getApiBaseUrl(network);
+  try {
+    const response = await fetchWithTimeout(`${baseUrl}/tx/${txid}/outspends`);
+    if (!response.ok && response.status !== 404) {
+      throw new Error(
+        `Failed to get tx outspends for ${txid}: ${response.statusText}`,
+      );
+    }
+    if (response.status === 404) {
+      return null;
+    }
+    return response.json() as Promise<TxOutspend[]>;
+  } catch (error) {
+    logger.error(`Error fetching tx outspends for ${txid} on ${network}`, error);
     throw error;
   }
 }

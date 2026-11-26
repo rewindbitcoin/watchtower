@@ -109,7 +109,7 @@ try {
 
 // Initialize the app
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 
 // Import and use request ID middleware
 import { requestIdMiddleware } from "./middleware";
