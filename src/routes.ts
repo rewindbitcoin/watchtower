@@ -22,6 +22,34 @@ import { NotificationData } from "./notifications";
 const logger = createLogger("Routes");
 
 const TXID_REGEX = /^[0-9a-f]{64}$/i;
+const HEX_REGEX = /^[0-9a-f]+$/i;
+const MAX_VAULTS_PER_REQUEST = 200;
+const MAX_TRIGGER_TXIDS_PER_VAULT = 200;
+const MAX_PUSH_TOKEN_LENGTH = 512;
+const MAX_WALLET_UUID_LENGTH = 256;
+const MAX_WALLET_NAME_LENGTH = 256;
+const MAX_WATCHTOWER_ID_LENGTH = 512;
+const MAX_VAULT_ID_LENGTH = 256;
+const MAX_LOCALE_LENGTH = 32;
+const MAX_COMMITMENT_HEX_LENGTH = 200_000;
+const MAX_BACKUP_TX_HEX_LENGTH = 20_000;
+
+function isNonEmptyString(value: unknown, maxLength: number): value is string {
+  return (
+    typeof value === "string" && value.length > 0 && value.length <= maxLength
+  );
+}
+
+function getRequestBody(req: Request): Record<string, unknown> {
+  return req.body && typeof req.body === "object" && !Array.isArray(req.body)
+    ? (req.body as Record<string, unknown>)
+    : {};
+}
+
+function getNetworkIdParam(req: Request): string {
+  const raw = req.params.networkId;
+  return typeof raw === "string" && raw.length > 0 ? raw : "bitcoin";
+}
 
 class RouteError extends Error {
   statusCode: number;
@@ -65,15 +93,22 @@ export function registerRoutes(
     ["/watchtower/register", "/:networkId/watchtower/register"],
     async (req: Request, res: Response): Promise<void> => {
       // Default to bitcoin if no networkId is provided in the path
-      const networkId = req.params.networkId || "bitcoin";
+      const networkId = getNetworkIdParam(req);
+      const body = getRequestBody(req);
       const {
         pushToken,
         vaults,
         walletUUID,
         walletName,
         watchtowerId, // Client-provided unique ID for the watchtower instance
-        locale = "en",
-      } = req.body;
+        locale: rawLocale = "en",
+      } = body;
+      const locale =
+        typeof rawLocale === "string" &&
+        rawLocale.length > 0 &&
+        rawLocale.length <= MAX_LOCALE_LENGTH
+          ? rawLocale
+          : "en";
       try {
         // Validate network parameter
         if (!["bitcoin", "testnet", "tape", "regtest"].includes(networkId)) {
@@ -92,11 +127,12 @@ export function registerRoutes(
         }
 
         if (
-          !pushToken ||
+          !isNonEmptyString(pushToken, MAX_PUSH_TOKEN_LENGTH) ||
           !Array.isArray(vaults) ||
-          !walletUUID ||
-          !walletName ||
-          !watchtowerId
+          vaults.length > MAX_VAULTS_PER_REQUEST ||
+          !isNonEmptyString(walletUUID, MAX_WALLET_UUID_LENGTH) ||
+          !isNonEmptyString(walletName, MAX_WALLET_NAME_LENGTH) ||
+          !isNonEmptyString(watchtowerId, MAX_WATCHTOWER_ID_LENGTH)
         ) {
           res.status(400).json({
             error:
@@ -122,10 +158,10 @@ export function registerRoutes(
               rawVault as Record<string, unknown>;
 
             if (
-              typeof vaultId !== "string" ||
-              !vaultId ||
+              !isNonEmptyString(vaultId, MAX_VAULT_ID_LENGTH) ||
               !Array.isArray(triggerTxIds) ||
               triggerTxIds.length === 0 ||
+              triggerTxIds.length > MAX_TRIGGER_TXIDS_PER_VAULT ||
               !triggerTxIds.every(isValidTxid)
             ) {
               logger.error(
@@ -156,16 +192,30 @@ export function registerRoutes(
 
             if (
               backupTx !== undefined &&
-              (typeof backupTx !== "string" || backupTx.trim() === "")
+              (!isNonEmptyString(backupTx, MAX_BACKUP_TX_HEX_LENGTH) ||
+                backupTx.length % 2 !== 0 ||
+                !HEX_REGEX.test(backupTx))
             ) {
               throw new RouteError(
                 400,
-                "Invalid vault data. backupTx must be a non-empty hex string when provided",
+                "Invalid vault data. backupTx must be a valid hex string when provided",
+              );
+            }
+
+            if (
+              commitment !== undefined &&
+              (!isNonEmptyString(commitment, MAX_COMMITMENT_HEX_LENGTH) ||
+                commitment.length % 2 !== 0 ||
+                !HEX_REGEX.test(commitment))
+            ) {
+              throw new RouteError(
+                400,
+                "Invalid vault data. commitment must be a valid hex string when provided",
               );
             }
 
             if (requireCommitments) {
-              if (typeof commitment !== "string" || commitment.trim() === "") {
+              if (typeof commitment !== "string" || commitment.length === 0) {
                 logger.error(
                   `Missing commitment for vault ${vaultId} on ${networkId} network`,
                 );
@@ -417,8 +467,8 @@ export function registerRoutes(
     ["/watchtower/ack", "/:networkId/watchtower/ack"],
     async (req: Request, res: Response): Promise<void> => {
       // Default to bitcoin if no networkId is provided in the path
-      const networkId = req.params.networkId || "bitcoin";
-      const { pushToken, vaultId } = req.body;
+      const networkId = getNetworkIdParam(req);
+      const { pushToken, vaultId } = getRequestBody(req);
 
       try {
         // Validate network parameter
@@ -437,7 +487,10 @@ export function registerRoutes(
           return;
         }
 
-        if (!pushToken || !vaultId) {
+        if (
+          !isNonEmptyString(pushToken, MAX_PUSH_TOKEN_LENGTH) ||
+          !isNonEmptyString(vaultId, MAX_VAULT_ID_LENGTH)
+        ) {
           res.status(400).json({
             error: "Invalid input data. pushToken and vaultId are required",
           });
@@ -493,8 +546,8 @@ export function registerRoutes(
     ["/watchtower/notifications", "/:networkId/watchtower/notifications"],
     async (req: Request, res: Response): Promise<void> => {
       // Default to bitcoin if no networkId is provided in the path
-      const networkId = req.params.networkId || "bitcoin";
-      const { pushToken } = req.body;
+      const networkId = getNetworkIdParam(req);
+      const { pushToken } = getRequestBody(req);
 
       try {
         // Validate network parameter
@@ -513,7 +566,7 @@ export function registerRoutes(
           return;
         }
 
-        if (!pushToken) {
+        if (!isNonEmptyString(pushToken, MAX_PUSH_TOKEN_LENGTH)) {
           res.status(400).json({
             error:
               "Invalid input data. pushToken is required in the request body",

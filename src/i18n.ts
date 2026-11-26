@@ -71,9 +71,9 @@ export function getMessage(
   // Get the message template
   let message = messages[normalizedLocale][messageType];
 
-  // Replace all placeholders with their values
+  // Replace all placeholders with their values safely (avoid $-pattern expansion)
   Object.entries(placeholders).forEach(([key, value]) => {
-    message = message.replace(`{${key}}`, String(value));
+    message = message.replace(`{${key}}`, () => String(value));
   });
 
   return message;

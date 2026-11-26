@@ -34,11 +34,11 @@ function buildVaultTx({
   const tx = new bitcoin.Transaction();
   tx.version = version;
   tx.addInput(Buffer.alloc(32, seed), 0, 0xfffffffd);
-  tx.addOutput(p2wpkhScript(seed + 10), 100_000); // vout 0: vault
-  tx.addOutput(p2wpkhScript(seed + 20), 500); // vout 1: backup
-  tx.addOutput(p2wpkhScript(seed + 30), 20_000); // vout 2: reserve
+  tx.addOutput(p2wpkhScript(seed + 10), 100_000n); // vout 0: vault
+  tx.addOutput(p2wpkhScript(seed + 20), 500n); // vout 1: backup
+  tx.addOutput(p2wpkhScript(seed + 30), 20_000n); // vout 2: reserve
   for (const out of extraOutputs) {
-    tx.addOutput(out.script, out.value);
+    tx.addOutput(out.script, BigInt(out.value));
   }
   return tx;
 }
@@ -65,11 +65,11 @@ function buildRewind2BackupTx({
       Math.min(offset + maxChunkBytes, payload.length),
     );
     const embed = bitcoin.payments.embed({ data: [chunk] });
-    tx.addOutput(embed.output, 0);
+    tx.addOutput(embed.output, 0n);
   }
 
   if (addNonOpReturnOutput) {
-    tx.addOutput(p2wpkhScript(0x99), 546);
+    tx.addOutput(p2wpkhScript(0x99), 546n);
   }
 
   return tx;
@@ -81,10 +81,10 @@ function buildTriggerTx({ vaultTx, version = vaultTx.version, seed = 77 } = {}) 
   tx.addInput(vaultTx.getHash(), 0, 0xfffffffd);
   tx.addOutput(
     Buffer.concat([Buffer.from([0x00, 0x20]), Buffer.alloc(32, seed)]),
-    99_500,
+    99_500n,
   );
   // P2A anchor output (51 02 4e 73)
-  tx.addOutput(Buffer.from("51024e73", "hex"), version === 3 ? 0 : 241);
+  tx.addOutput(Buffer.from("51024e73", "hex"), version === 3 ? 0n : 241n);
   return tx;
 }
 
@@ -266,8 +266,8 @@ function createMockEsplora() {
             vout: inp.index,
           })),
           vout: entry.tx.outs.map((out) => ({
-            scriptpubkey: out.script.toString("hex"),
-            value: out.value,
+            scriptpubkey: Buffer.from(out.script).toString("hex"),
+            value: Number(out.value),
           })),
           status: entry.status,
         }),
@@ -394,13 +394,38 @@ test("Watchtower HTTP API + Rewind1/Rewind2 commitment verification + monitoring
     });
 
     const app = express();
+    app.disable("x-powered-by");
     app.use(express.json({ limit: "1mb" }));
+    const { requestIdMiddleware } = await import("../dist/middleware.js");
+    app.use(requestIdMiddleware);
     registerRoutes(app, tmpDir, true, { commitmentRetryDelaysMs: [0] });
     wtServer = http.createServer(app);
     const wtBaseUrl = await listen(wtServer);
-    // Health check
-    const hc = await fetch(`${wtBaseUrl}/generate_204`);
+
+    // Health check + security headers / sanitized X-Request-ID
+    const hc = await fetch(`${wtBaseUrl}/generate_204`, {
+      headers: { "X-Request-ID": "bad header with spaces/slashes" },
+    });
     assert.equal(hc.status, 204);
+    assert.equal(hc.headers.get("x-powered-by"), null);
+    assert.match(
+      hc.headers.get("x-request-id") || "",
+      /^[0-9a-f-]{36}$/i,
+    );
+
+    // Missing JSON body returns 400 (not 500 under Express 5)
+    const emptyBodyRes = await fetch(`${wtBaseUrl}/regtest/watchtower/notifications`, {
+      method: "POST",
+    });
+    assert.equal(emptyBodyRes.status, 400);
+
+    // Oversized pushToken rejected with 400
+    const hugeTokenRes = await fetch(`${wtBaseUrl}/regtest/watchtower/notifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pushToken: "x".repeat(600) }),
+    });
+    assert.equal(hugeTokenRes.status, 400);
 
     // Disabled network returns 503
     const disabledRes = await fetch(`${wtBaseUrl}/watchtower/register`, {

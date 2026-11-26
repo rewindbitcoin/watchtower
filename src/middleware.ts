@@ -28,6 +28,8 @@ declare global {
   }
 }
 
+const SAFE_REQUEST_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
+
 /**
  * Middleware to add a unique request ID to each request
  */
@@ -36,11 +38,15 @@ export function requestIdMiddleware(
   res: Response,
   next: NextFunction,
 ) {
-  // Check if client provided a request ID
-  const clientProvidedId = req.headers["x-request-id"];
+  // Check if client provided a safe request ID (prevents CRLF/log injection)
+  const rawHeader = req.headers["x-request-id"];
+  const clientProvidedId =
+    typeof rawHeader === "string" && SAFE_REQUEST_ID_REGEX.test(rawHeader)
+      ? rawHeader
+      : undefined;
 
-  // Use client ID or generate a new one
-  req.requestId = (clientProvidedId as string) || randomUUID();
+  // Use sanitized client ID or generate a new one
+  req.requestId = clientProvidedId || randomUUID();
 
   // Add it to response headers for debugging
   res.setHeader("X-Request-ID", req.requestId);

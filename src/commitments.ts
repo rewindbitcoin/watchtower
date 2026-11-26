@@ -53,7 +53,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isP2WPKHScript(script: Buffer): boolean {
+function isP2WPKHScript(script: Uint8Array): boolean {
   return script.length === 22 && script[0] === 0x00 && script[1] === 0x14;
 }
 
@@ -69,12 +69,12 @@ export function extractRewind2BackupPayload(
 ): Buffer | null {
   if (backupTx.outs.length === 0) return null;
 
-  const chunks: Buffer[] = [];
+  const chunks: Uint8Array[] = [];
   for (const out of backupTx.outs) {
-    if (out.value !== 0 || out.script[0] !== bitcoin.opcodes.OP_RETURN) {
+    if (out.value !== 0n || out.script[0] !== bitcoin.opcodes.OP_RETURN) {
       return null;
     }
-    let data: Buffer[] | undefined;
+    let data: Uint8Array[] | undefined;
     try {
       data = bitcoin.payments.embed({ output: out.script }).data;
     } catch {
@@ -90,9 +90,9 @@ export function extractRewind2BackupPayload(
   if (
     !firstChunk ||
     firstChunk.length < REWIND2_BACKUP_HEADER.length ||
-    !firstChunk
-      .subarray(0, REWIND2_BACKUP_HEADER.length)
-      .equals(REWIND2_BACKUP_HEADER)
+    !Buffer.from(
+      firstChunk.subarray(0, REWIND2_BACKUP_HEADER.length),
+    ).equals(REWIND2_BACKUP_HEADER)
   ) {
     return null;
   }

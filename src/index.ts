@@ -109,6 +109,7 @@ try {
 
 // Initialize the app
 const app = express();
+app.disable("x-powered-by");
 app.use(express.json({ limit: "1mb" }));
 
 // Import and use request ID middleware
