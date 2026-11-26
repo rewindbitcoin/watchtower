@@ -766,6 +766,74 @@ test("Watchtower HTTP API + Rewind1/Rewind2 commitment verification + monitoring
     const pushesBefore = sentPushes.length;
     await monitorTransactions("regtest");
     assert.equal(sentPushes.length, pushesBefore);
+
+    // 11. Device cap per vaultId (max 20 distinct pushTokens; idempotent re-register still 200; 21st -> 429)
+    for (let i = 2; i <= 20; i++) {
+      const capRes = await fetch(`${wtBaseUrl}/regtest/watchtower/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pushToken: `ExponentPushToken[forged-dev-${i}]`,
+          walletUUID: "wallet-forged",
+          walletName: "Forged",
+          watchtowerId: `${wtBaseUrl}/regtest/watchtower`,
+          vaults: [
+            {
+              vaultId: "vault-forged",
+              vaultNumber: 1,
+              triggerTxIds: [unrelatedTrigger.getId()],
+              commitment: fakeVaultTx.toHex(),
+              backupTx: fakeBackupTx.toHex(),
+            },
+          ],
+        }),
+      });
+      assert.equal(capRes.status, 200);
+    }
+
+    // Re-registering an existing device on a full vault stays idempotent (200)
+    const idempotentRes = await fetch(`${wtBaseUrl}/regtest/watchtower/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pushToken: "ExponentPushToken[forged]",
+        walletUUID: "wallet-forged",
+        walletName: "Forged",
+        watchtowerId: `${wtBaseUrl}/regtest/watchtower`,
+        vaults: [
+          {
+            vaultId: "vault-forged",
+            vaultNumber: 1,
+            triggerTxIds: [unrelatedTrigger.getId()],
+            commitment: fakeVaultTx.toHex(),
+            backupTx: fakeBackupTx.toHex(),
+          },
+        ],
+      }),
+    });
+    assert.equal(idempotentRes.status, 200);
+
+    // 21st distinct device is rejected with 429 Too Many Requests
+    const overCapRes = await fetch(`${wtBaseUrl}/regtest/watchtower/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pushToken: "ExponentPushToken[forged-dev-21]",
+        walletUUID: "wallet-forged",
+        walletName: "Forged",
+        watchtowerId: `${wtBaseUrl}/regtest/watchtower`,
+        vaults: [
+          {
+            vaultId: "vault-forged",
+            vaultNumber: 1,
+            triggerTxIds: [unrelatedTrigger.getId()],
+            commitment: fakeVaultTx.toHex(),
+            backupTx: fakeBackupTx.toHex(),
+          },
+        ],
+      }),
+    });
+    assert.equal(overCapRes.status, 429);
   } finally {
     setPushNotificationSender(undefined);
     closeAddressesDb("regtest");

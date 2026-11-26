@@ -25,6 +25,7 @@ const TXID_REGEX = /^[0-9a-f]{64}$/i;
 const HEX_REGEX = /^[0-9a-f]+$/i;
 const MAX_VAULTS_PER_REQUEST = 200;
 const MAX_TRIGGER_TXIDS_PER_VAULT = 200;
+const MAX_DEVICES_PER_VAULT = 20;
 const MAX_PUSH_TOKEN_LENGTH = 512;
 const MAX_WALLET_UUID_LENGTH = 256;
 const MAX_WALLET_NAME_LENGTH = 256;
@@ -77,6 +78,7 @@ function isValidTxid(value: unknown): value is string {
 
 export interface RegisterRoutesOptions {
   commitmentRetryDelaysMs?: number[];
+  maxDevicesPerVault?: number;
 }
 
 export function registerRoutes(
@@ -349,6 +351,29 @@ export function registerRoutes(
                     locale,
                   },
                 );
+              }
+
+              // Cap distinct pushTokens per vaultId to prevent device-multiplication spam
+              const maxDevicesPerVault =
+                options?.maxDevicesPerVault ?? MAX_DEVICES_PER_VAULT;
+              const alreadyRegisteredForDevice = db
+                .prepare(
+                  "SELECT 1 FROM notifications WHERE pushToken = ? AND vaultId = ?",
+                )
+                .get(pushToken, vaultId);
+              if (!alreadyRegisteredForDevice) {
+                const deviceCount = db
+                  .prepare(
+                    "SELECT COUNT(*) AS count FROM notifications WHERE vaultId = ?",
+                  )
+                  .get(vaultId) as { count: number } | undefined;
+                if (deviceCount && deviceCount.count >= maxDevicesPerVault) {
+                  throw new RouteError(
+                    429,
+                    "Too many devices",
+                    `Maximum number of registered devices (${maxDevicesPerVault}) reached for vault`,
+                  );
+                }
               }
 
               // Insert notification entry and check if it was actually inserted

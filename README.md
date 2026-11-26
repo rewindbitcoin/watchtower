@@ -311,6 +311,7 @@ The language is specified using the `locale` parameter during vault registration
   - `200 OK`: Registration successful
   - `400 Bad Request`: Invalid input data (malformed fields, txids, or hex)
   - `403 Forbidden`: Invalid, reused, or unverified commitment transaction (missing authorized Rewind1 address or on-chain Rewind2 `REW\x01` backup)
+  - `429 Too Many Requests`: Maximum number of registered devices (20) reached for a vault
   - `503 Service Unavailable`: Requested network is disabled or blockchain explorer is temporarily unavailable while verifying a Rewind2 commitment
 
 ### Acknowledge Notification Receipt
