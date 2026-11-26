@@ -165,8 +165,9 @@ The Watchtower API uses a commitment verification system to prevent abuse:
   - Prevents spam registrations by requiring a real on-chain vault transaction
   - Ensures only legitimate vaults can be registered with the service
 - Each commitment can only be used for one vault ID
-- Note: If you're running your own private watchtower, you can disable this feature
-  as long as you don't make your service publicly available
+- **Private vs. public deployments:**
+  - If you're running a **private** watchtower (only accessible on your LAN/VPN), you can leave `--with-commitments` disabled (the default).
+  - If you expose your watchtower **publicly** (including self-hosted community instances), enable `--with-commitments`. For Rewind2 vaults, no `{networkId}.sqlite` authorized-addresses database is required — commitment proofs are verified directly against the blockchain/mempool via Esplora.
 
 ---
 
@@ -308,9 +309,9 @@ The language is specified using the `locale` parameter during vault registration
 
 - **Responses:**
   - `200 OK`: Registration successful
-  - `400 Bad Request`: Invalid input data or commitment transaction
-  - `403 Forbidden`: Commitment transaction doesn't pay to an authorized address
-  - `409 Conflict`: Vault has already been accessed and cannot be registered again
+  - `400 Bad Request`: Invalid input data (malformed fields, txids, or hex)
+  - `403 Forbidden`: Invalid, reused, or unverified commitment transaction (missing authorized Rewind1 address or on-chain Rewind2 `REW\x01` backup)
+  - `503 Service Unavailable`: Requested network is disabled or blockchain explorer is temporarily unavailable while verifying a Rewind2 commitment
 
 ### Acknowledge Notification Receipt
 
